@@ -9,8 +9,11 @@ BASE_URL env var overrides the default http://127.0.0.1:8000.
 
 The fast scenario anchors itself to the server's current minute and reads with
 ``?at_minute=<anchor>`` so assertions are deterministic even across a minute
-boundary.  The ``--expiry`` phase deliberately uses the *natural* server clock
-and waits for a seeded current-minute bucket to age out of the 5-bucket window.
+boundary.  It also exercises the collector-isolation flow end to end: mixed
+collector sources, the withdrawal snapshot with idempotent retry, rejection of
+an isolated id while other collectors keep reporting, and recomputed stats.
+The ``--expiry`` phase deliberately uses the *natural* server clock and waits
+for a seeded current-minute bucket to age out of the 5-bucket window.
 """
 
 from __future__ import annotations
@@ -211,6 +214,134 @@ def main() -> int:
         final = client.get(f"/v1/routes/{conc_route}/stats").json()
         ok("final concurrency route reconciles", reconcile(final),
            json.dumps(final["reconciliation"]))
+
+        # ------------------------------------------------------- collector isolation
+        iso_route = "live-isolation"
+        client.post("/v1/admin/reset")
+        i0 = anchor_minute()
+        dup_id = "gw-dup-live"
+        good_id = "gw-good-live"
+        # Mixed sources on shared route/customer/minutes, plus one legacy record.
+        for cid in (dup_id, good_id):
+            for _ in range(4):
+                r = client.post("/v1/records", json={"route": iso_route, "customer": "shared",
+                                                     "status_code": 200, "minute": i0,
+                                                     "collector_id": cid})
+                assert r.status_code == 202, r.text
+        r = client.post("/v1/records", json={"route": iso_route, "customer": "shared",
+                                             "status_code": 503, "minute": i0 - 1,
+                                             "collector_id": dup_id})
+        assert r.status_code == 202, r.text
+        r = client.post("/v1/records", json={"route": iso_route, "customer": "shared",
+                                             "status_code": 200, "minute": i0 - 1,
+                                             "collector_id": good_id})
+        assert r.status_code == 202, r.text
+        # Legacy payload without collector id still accepted.
+        r = client.post("/v1/records", json={"route": iso_route, "customer": "legacy-c",
+                                             "status_code": 200, "minute": i0})
+        ok("legacy payload without collector id accepted", r.status_code == 202, r.text)
+        # Duplicator-only customer, plus a second route touched by the same id.
+        for _ in range(3):
+            r = client.post("/v1/records", json={"route": iso_route, "customer": "dup-only",
+                                                 "status_code": 200, "minute": i0,
+                                                 "collector_id": dup_id})
+            assert r.status_code == 202, r.text
+        r = client.post("/v1/records", json={"route": "live-isolation-2", "customer": "x",
+                                             "status_code": 502, "minute": i0,
+                                             "collector_id": dup_id})
+        assert r.status_code == 202, r.text
+
+        before = client.get(f"/v1/routes/{iso_route}/stats", params={"at_minute": i0}).json()
+        # 4+4 + 1+1 + 1 legacy + 3 = 14 requests; one 503 from the duplicator.
+        ok("mixed-source totals before isolation 14/1",
+           (before["totals"]["requests"], before["totals"]["errors_5xx"]) == (14, 1),
+           str(before["totals"]))
+        ok("no excluded collectors before isolation", before["excluded_collectors"] == [])
+
+        r = client.post(f"/v1/collectors/{dup_id}/isolation")
+        ok("isolate call 200", r.status_code == 200, r.text)
+        iso = r.json()
+        # In-window duplicator cells: 4 (shared@i0) + 1 (shared 503@i0-1)
+        # + 3 (dup-only@i0) + 1 (route2 502@i0) = 9 requests, 2 5xx.
+        ok("withdrawal snapshot 9/2 with five-minute window",
+           (iso["withdrawn_requests"], iso["withdrawn_errors_5xx"]) == (9, 2)
+           and iso["window"]["bucket_count"] == 5
+           and iso["window"]["from_minute"] == i0 - 4,
+           json.dumps(iso))
+        ok("affected routes include both routes",
+           iso["affected_routes"] == ["live-isolation", "live-isolation-2"],
+           str(iso["affected_routes"]))
+
+        # Retry must return the identical first snapshot.
+        r2 = client.post(f"/v1/collectors/{dup_id}/isolation")
+        iso2 = r2.json()
+        ok("retry idempotent (already_isolated, same counters)",
+           iso2["already_isolated"] is True and iso["already_isolated"] is False
+           and iso2["withdrawn_requests"] == iso["withdrawn_requests"]
+           and iso2["withdrawn_errors_5xx"] == iso["withdrawn_errors_5xx"]
+           and iso2["isolated_at_minute"] == iso["isolated_at_minute"],
+           json.dumps(iso2))
+        g = client.get(f"/v1/collectors/{dup_id}/isolation")
+        ok("GET isolation status matches snapshot",
+           g.status_code == 200 and g.json()["withdrawn_requests"] == 9, g.text)
+        ok("unknown collector 404 NOT_ISOLATED",
+           client.get("/v1/collectors/gw-unknown/isolation").status_code == 404)
+        listed = client.get("/v1/collectors").json()
+        ok("isolation list contains duplicator",
+           [x["collector_id"] for x in listed["isolated"]] == [dup_id], json.dumps(listed))
+
+        after = client.get(f"/v1/routes/{iso_route}/stats", params={"at_minute": i0}).json()
+        # 14 - 8 duplicator cells on this route = 6 requests; the only 5xx on it
+        # was the duplicator's 503, so errors drop to 0.
+        ok("totals recomputed after withdrawal 6/0",
+           (after["totals"]["requests"], after["totals"]["errors_5xx"]) == (6, 0),
+           str(after["totals"]))
+        ok("excluded collector reported on stats", after["excluded_collectors"] == [dup_id])
+        ok("post-isolation query reconciles", reconcile(after), json.dumps(after["reconciliation"]))
+        ok("dup-only customer removed with its sole source",
+           all(c["customer"] != "dup-only" for c in after["customers"]))
+        # Replay at an earlier reference minute uses the same isolation state.
+        replay = client.get(f"/v1/routes/{iso_route}/stats", params={"at_minute": i0 - 2}).json()
+        ok("at_minute replay keeps same isolation state",
+           replay["excluded_collectors"] == [dup_id] and reconcile(replay),
+           json.dumps(replay["excluded_collectors"]))
+        # Second route's duplicator 502 was withdrawn too.
+        r2stats = client.get("/v1/routes/live-isolation-2/stats", params={"at_minute": i0}).json()
+        ok("second route fully withdrawn to 0/0",
+           r2stats["totals"] == {"requests": 0, "errors_5xx": 0}, str(r2stats["totals"]))
+        # Overview reflects the exclusion.
+        overview = client.get("/v1/routes").json()["routes"]
+        entry = next(e for e in overview if e["route"] == iso_route)
+        ok("overview excludes collector and shows recomputed totals",
+           entry["excluded_collectors"] == [dup_id]
+           and entry["totals"] == {"requests": 6, "errors_5xx": 0}, json.dumps(entry))
+
+        # Interleaved admission: duplicator refused, good collector + legacy land.
+        rej = client.post("/v1/records", json={"route": iso_route, "customer": "shared",
+                                               "status_code": 200, "minute": i0,
+                                               "collector_id": dup_id})
+        ok("isolated collector rejected COLLECTOR_ISOLATED",
+           rej.status_code == 422 and rej.json()["detail"]["code"] == "COLLECTOR_ISOLATED",
+           rej.text)
+        ok_post = client.post("/v1/records", json={"route": iso_route, "customer": "shared",
+                                                   "status_code": 200, "minute": i0,
+                                                   "collector_id": good_id})
+        ok("other collector still accepted during withdrawal", ok_post.status_code == 202, ok_post.text)
+        legacy_post = client.post("/v1/records", json={"route": iso_route, "customer": "legacy-c",
+                                                       "status_code": 500, "minute": i0})
+        ok("legacy reports still accepted during withdrawal",
+           legacy_post.status_code == 202, legacy_post.text)
+        final_iso = client.get(f"/v1/routes/{iso_route}/stats", params={"at_minute": i0}).json()
+        # 6 after withdrawal + 1 good-collector request + 1 legacy 500 request.
+        ok("interleaved totals 8/1 and reconciled",
+           (final_iso["totals"]["requests"], final_iso["totals"]["errors_5xx"]) == (8, 1)
+           and reconcile(final_iso), json.dumps(final_iso["totals"]))
+        # Body-form endpoint works with a slash-bearing id.
+        rb = client.post("/v1/collectors/isolation", json={"collector_id": "dc/rack-9/2"})
+        ok("body-form isolation for slash id",
+           rb.status_code == 200 and rb.json()["collector_id"] == "dc/rack-9/2", rb.text)
+        client.post("/v1/admin/reset")
+        ok("reset clears isolations", client.get("/v1/collectors").json()["count"] == 0)
 
         # ------------------------------------------------------- real expiry wait
         if RUN_EXPIRY:

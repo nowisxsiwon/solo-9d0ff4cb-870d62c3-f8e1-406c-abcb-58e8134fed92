@@ -3,16 +3,19 @@
 {
   "status": "ok",
   "service": "gateway-customer-metrics",
-  "version": "1.0.0",
-  "now_minute": 29939424
+  "version": "1.1.0",
+  "now_minute": 29939925
 }
-now_minute=29939424  受理窗口: 29939420 .. 29939424
+now_minute=29939925  受理窗口: 29939921 .. 29939925
 
 [1m=== 1. 一键写入演示场景（也可在 /docs 调 POST /v1/demo/seed） ===[0m
 {
   "ok": true,
-  "now_minute": 29939424,
+  "now_minute": 29939925,
   "seeded_records": 77,
+  "duplicate_collector": "gw-dup-7",
+  "duplicate_records": 14,
+  "hint": "调 POST /v1/collectors/gw-dup-7/isolation 即可撤回该采集器的 14 笔重复上报；响应给出窗口内撤回的请求数/5xx 数，随后该编号上报被拒收，路由统计按剩余来源重算。",
   "routes": [
     {
       "route": "order-api",
@@ -27,15 +30,16 @@ now_minute=29939424  受理窗口: 29939420 .. 29939424
         "regular_slots": 2
       },
       "totals": {
-        "requests": 48,
-        "errors_5xx": 10
+        "requests": 58,
+        "errors_5xx": 12
       },
       "listed": [
         "vip-troubleshoot",
         "regular-alpha",
         "regular-beta"
       ],
-      "other_requests": 10,
+      "other_requests": 11,
+      "excluded_collectors": [],
       "reconciliation_match": true
     },
     {
@@ -51,14 +55,15 @@ now_minute=29939424  受理窗口: 29939420 .. 29939424
         "regular_slots": 1
       },
       "totals": {
-        "requests": 29,
-        "errors_5xx": 5
+        "requests": 33,
+        "errors_5xx": 7
       },
       "listed": [
         "pay-vip",
         "pay-fast"
       ],
-      "other_requests": 10,
+      "other_requests": 12,
+      "excluded_collectors": [],
       "reconciliation_match": true
     }
   ]
@@ -68,15 +73,15 @@ now_minute=29939424  受理窗口: 29939420 .. 29939424
 {
   "route": "order-api",
   "window": {
-    "as_of_minute": 29939424,
-    "from_minute": 29939420,
-    "to_minute": 29939424,
+    "as_of_minute": 29939925,
+    "from_minute": 29939921,
+    "to_minute": 29939925,
     "minutes": [
-      29939420,
-      29939421,
-      29939422,
-      29939423,
-      29939424
+      29939921,
+      29939922,
+      29939923,
+      29939924,
+      29939925
     ],
     "bucket_count": 5
   },
@@ -91,101 +96,101 @@ now_minute=29939424  受理窗口: 29939420 .. 29939424
     "regular_slots": 2
   },
   "totals": {
-    "requests": 48,
-    "errors_5xx": 10
+    "requests": 58,
+    "errors_5xx": 12
   },
-  "total_requests": 48,
-  "total_errors_5xx": 10,
+  "total_requests": 58,
+  "total_errors_5xx": 12,
   "minute_series": [
     {
-      "minute": 29939420,
+      "minute": 29939921,
       "requests": 2,
       "errors_5xx": 0
     },
     {
-      "minute": 29939421,
+      "minute": 29939922,
       "requests": 8,
       "errors_5xx": 3
     },
     {
-      "minute": 29939422,
+      "minute": 29939923,
       "requests": 7,
       "errors_5xx": 3
     },
     {
-      "minute": 29939423,
-      "requests": 13,
+      "minute": 29939924,
+      "requests": 16,
       "errors_5xx": 2
     },
     {
-      "minute": 29939424,
-      "requests": 18,
-      "errors_5xx": 2
+      "minute": 29939925,
+      "requests": 25,
+      "errors_5xx": 4
     }
   ],
   "customers": [
     {
       "customer": "vip-troubleshoot",
       "tier": "priority",
-      "requests": 20,
-      "errors_5xx": 4,
+      "requests": 25,
+      "errors_5xx": 6,
       "minute_series": [
         {
-          "minute": 29939420,
+          "minute": 29939921,
           "requests": 2,
           "errors_5xx": 0
         },
         {
-          "minute": 29939421,
+          "minute": 29939922,
           "requests": 3,
           "errors_5xx": 1
         },
         {
-          "minute": 29939422,
+          "minute": 29939923,
           "requests": 4,
           "errors_5xx": 0
         },
         {
-          "minute": 29939423,
-          "requests": 5,
+          "minute": 29939924,
+          "requests": 8,
           "errors_5xx": 2
         },
         {
-          "minute": 29939424,
-          "requests": 6,
-          "errors_5xx": 1
+          "minute": 29939925,
+          "requests": 8,
+          "errors_5xx": 3
         }
       ]
     },
     {
       "customer": "regular-alpha",
       "tier": "regular",
-      "requests": 10,
+      "requests": 14,
       "errors_5xx": 1,
       "minute_series": [
         {
-          "minute": 29939420,
+          "minute": 29939921,
           "requests": 0,
           "errors_5xx": 0
         },
         {
-          "minute": 29939421,
+          "minute": 29939922,
           "requests": 0,
           "errors_5xx": 0
         },
         {
-          "minute": 29939422,
+          "minute": 29939923,
           "requests": 0,
           "errors_5xx": 0
         },
         {
-          "minute": 29939423,
+          "minute": 29939924,
           "requests": 0,
           "errors_5xx": 0
         },
         {
-          "minute": 29939424,
-          "requests": 10,
+          "minute": 29939925,
+          "requests": 14,
           "errors_5xx": 1
         }
       ]
@@ -197,27 +202,27 @@ now_minute=29939424  受理窗口: 29939420 .. 29939424
       "errors_5xx": 0,
       "minute_series": [
         {
-          "minute": 29939420,
+          "minute": 29939921,
           "requests": 0,
           "errors_5xx": 0
         },
         {
-          "minute": 29939421,
+          "minute": 29939922,
           "requests": 0,
           "errors_5xx": 0
         },
         {
-          "minute": 29939422,
+          "minute": 29939923,
           "requests": 0,
           "errors_5xx": 0
         },
         {
-          "minute": 29939423,
+          "minute": 29939924,
           "requests": 8,
           "errors_5xx": 0
         },
         {
-          "minute": 29939424,
+          "minute": 29939925,
           "requests": 0,
           "errors_5xx": 0
         }
@@ -227,46 +232,47 @@ now_minute=29939424  受理窗口: 29939420 .. 29939424
   "other": {
     "customer": "__other__",
     "label": "其他（未单列客户共用）",
-    "requests": 10,
+    "requests": 11,
     "errors_5xx": 5,
     "minute_series": [
       {
-        "minute": 29939420,
+        "minute": 29939921,
         "requests": 0,
         "errors_5xx": 0
       },
       {
-        "minute": 29939421,
+        "minute": 29939922,
         "requests": 5,
         "errors_5xx": 2
       },
       {
-        "minute": 29939422,
+        "minute": 29939923,
         "requests": 3,
         "errors_5xx": 3
       },
       {
-        "minute": 29939423,
+        "minute": 29939924,
         "requests": 0,
         "errors_5xx": 0
       },
       {
-        "minute": 29939424,
-        "requests": 2,
+        "minute": 29939925,
+        "requests": 3,
         "errors_5xx": 0
       }
     ]
   },
+  "excluded_collectors": [],
   "reconciliation": {
     "match": true,
     "totals_match": true,
     "per_minute_match": true,
-    "listed_requests": 38,
-    "other_requests": 10,
-    "total_requests": 48,
-    "listed_errors_5xx": 5,
+    "listed_requests": 47,
+    "other_requests": 11,
+    "total_requests": 58,
+    "listed_errors_5xx": 7,
     "other_errors_5xx": 5,
-    "total_errors_5xx": 10
+    "total_errors_5xx": 12
   }
 }
 
@@ -288,27 +294,128 @@ now_minute=29939424  受理窗口: 29939420 .. 29939424
 }
 
 [1m=== 4. 再次查询：分项变化，总数与对账不变量 ===[0m
-totals: {'requests': 48, 'errors_5xx': 10} flat: 48 10
-customers: [('vip-troubleshoot', 'priority', 20, 4), ('regular-alpha', 'priority', 10, 1)]
-other: (18, 5)
-reconciliation: {'match': True, 'totals_match': True, 'per_minute_match': True, 'listed_requests': 30, 'other_requests': 18, 'total_requests': 48, 'listed_errors_5xx': 5, 'other_errors_5xx': 5, 'total_errors_5xx': 10}
+totals: {'requests': 58, 'errors_5xx': 12} flat: 58 12
+customers: [('vip-troubleshoot', 'priority', 25, 6), ('regular-alpha', 'priority', 14, 1)]
+other: (19, 5)
+reconciliation: {'match': True, 'totals_match': True, 'per_minute_match': True, 'listed_requests': 39, 'other_requests': 19, 'total_requests': 58, 'listed_errors_5xx': 7, 'other_errors_5xx': 5, 'total_errors_5xx': 12}
 DEMO_RECONCILIATION_OK
 
-[1m=== 5. 上报一笔新请求（当前分钟），随后查询 ===[0m
+[1m=== 5. 上报一笔新请求（当前分钟，带采集器编号），随后查询 ===[0m
 {
   "ok": true,
   "accepted": 1,
   "route": "order-api",
   "customer": "vip-troubleshoot",
-  "minute": 29939424,
+  "collector_id": "gw-main-1",
+  "minute": 29939925,
   "status_code": 503,
   "errors_5xx": 1,
   "window": [
-    29939420,
-    29939424
+    29939921,
+    29939925
   ]
 }
-vip-troubleshoot now: 21 requests / 5 5xx
+vip-troubleshoot now: 26 requests / 7 5xx
 reconciliation match: True
 
-[1m=== 完成。浏览器打开 http://127.0.0.1:8001/docs 可交互重试。 ===[0m
+[1m=== 6. 隔离重复上报的采集器 gw-dup-7：撤回已入账计数，返回窗口内撤回量 ===[0m
+{
+  "ok": true,
+  "collector_id": "gw-dup-7",
+  "isolated": true,
+  "already_isolated": false,
+  "isolated_at_minute": 29939925,
+  "window": {
+    "from_minute": 29939921,
+    "to_minute": 29939925,
+    "bucket_count": 5
+  },
+  "withdrawn_requests": 14,
+  "withdrawn_errors_5xx": 4,
+  "affected_routes": [
+    "order-api",
+    "pay-api"
+  ]
+}
+
+[1m=== 7. 再调一次隔离接口（重试）：返回首次结果，already_isolated=true ===[0m
+already_isolated: True withdrawn: 14 requests / 4 5xx
+
+[1m=== 8. 隔离后该编号上报被拒收；其他采集器与旧格式照常上报 ===[0m
+isolated post HTTP 422
+detail: {'code': 'COLLECTOR_ISOLATED', 'message': "collector 'gw-dup-7' is isolated: its reports are rejected and its previously accepted counts have been withdrawn", 'collector_id': 'gw-dup-7'}
+{
+  "ok": true,
+  "accepted": 1,
+  "route": "order-api",
+  "customer": "regular-alpha",
+  "collector_id": "gw-main-1",
+  "minute": 29939925,
+  "status_code": 200,
+  "errors_5xx": 0,
+  "window": [
+    29939921,
+    29939925
+  ]
+}
+{
+  "ok": true,
+  "accepted": 1,
+  "route": "order-api",
+  "customer": "legacy-cust",
+  "collector_id": null,
+  "minute": 29939925,
+  "status_code": 200,
+  "errors_5xx": 0,
+  "window": [
+    29939921,
+    29939925
+  ]
+}
+
+[1m=== 9. 统计已排除该采集器并重算；查询隔离状态与清单 ===[0m
+totals: {'requests': 51, 'errors_5xx': 11} excluded_collectors: ['gw-dup-7']
+reconciliation match: True
+{
+  "ok": true,
+  "collector_id": "gw-dup-7",
+  "isolated": true,
+  "already_isolated": true,
+  "isolated_at_minute": 29939925,
+  "window": {
+    "from_minute": 29939921,
+    "to_minute": 29939925,
+    "bucket_count": 5
+  },
+  "withdrawn_requests": 14,
+  "withdrawn_errors_5xx": 4,
+  "affected_routes": [
+    "order-api",
+    "pay-api"
+  ]
+}
+{
+  "isolated": [
+    {
+      "ok": true,
+      "collector_id": "gw-dup-7",
+      "isolated": true,
+      "already_isolated": true,
+      "isolated_at_minute": 29939925,
+      "window": {
+        "from_minute": 29939921,
+        "to_minute": 29939925,
+        "bucket_count": 5
+      },
+      "withdrawn_requests": 14,
+      "withdrawn_errors_5xx": 4,
+      "affected_routes": [
+        "order-api",
+        "pay-api"
+      ]
+    }
+  ],
+  "count": 1
+}
+
+[1m=== 完成。浏览器打开 http://127.0.0.1:8000/docs 可交互重试（见 isolation 分组）。 ===[0m

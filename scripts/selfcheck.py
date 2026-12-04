@@ -20,7 +20,11 @@ Coverage:
   7. randomized repartition churn keeps the reconciliation invariant
   8. thread concurrency against the store while ingesting / reconfiguring /
      querying
-  9. demo seed + admin reset
+  9. demo seed + admin reset (mixed collector sources + isolate walkthrough)
+ 10. collector isolation: legacy/attributed merge, withdrawal snapshot and
+     idempotent retry, post-isolation rejection, interleaved reporting,
+     ranking/other recompute, at_minute replay with one isolation state,
+     out-of-window sweep, body endpoint, mid-flight concurrency
 
 Exit code 0 iff every check passes.
 """
@@ -473,6 +477,11 @@ def main() -> int:
         body = r.json()
         assert_eq(body["ok"], True)
         assert_true(body["seeded_records"] > 0)
+        # Seed now also writes duplicate traffic tagged with a collector id.
+        dup = body["duplicate_collector"]
+        dup_records = body["duplicate_records"]
+        assert_eq(dup, "gw-dup-7")
+        assert_true(dup_records > 0)
         for route_summary in body["routes"]:
             assert_true(route_summary["reconciliation_match"], route_summary)
         s = stats("order-api")
@@ -481,17 +490,345 @@ def main() -> int:
         assert_eq(s["config"]["priority_customers"], ["vip-troubleshoot"])
         assert_eq([c["customer"] for c in s["customers"]],
                   ["vip-troubleshoot", "regular-alpha", "regular-beta"])
-        # K=3 with 1 priority -> 2 regular slots: alpha(10), beta(8) listed;
-        # gamma(3) + bulk-other-1(5) + bulk-other-2(2) share "other" = 10.
-        assert_eq(s["other"]["requests"], 10)
+        # K=3 with 1 priority -> 2 regular slots: alpha(+4 dup), beta(8) listed;
+        # gamma(3) + bulk-other-1(5) + bulk-other-2(2+1 dup) share "other":
+        # base other 10 + bulk-other-2 duplicate 1 = 11.
+        assert_eq(s["other"]["requests"], 11)
+        # Baseline order-api was 48/10; duplicate stream adds 10 requests / 2 5xx.
+        assert_eq(s["totals"], {"requests": 58, "errors_5xx": 12}, "seed mixed-source totals")
+        assert_eq(s["excluded_collectors"], [], "no isolation yet")
         rl = client.get("/v1/routes")
         assert_eq(rl.status_code, 200)
         assert_true(rl.json()["count"] >= 2)
+        # Isolate the duplicate collector straight from the seeded scenario:
+        # its 10 in-window order-api requests (2 5xx) must be withdrawn, totals
+        # return to the 48/10 baseline and other drops back to 10.
+        iso = client.post(f"/v1/collectors/{dup}/isolation")
+        assert_eq(iso.status_code, 200, iso.text)
+        ib = iso.json()
+        assert_eq(ib["already_isolated"], False, "first isolation takes effect")
+        assert_eq((ib["withdrawn_requests"], ib["withdrawn_errors_5xx"]), (14, 4),
+                  "withdrawal snapshot covers both routes")
+        assert_eq(ib["affected_routes"], ["order-api", "pay-api"])
+        # Retry returns the first result verbatim (apart from already_isolated).
+        ib2 = client.post(f"/v1/collectors/{dup}/isolation").json()
+        assert_eq(ib2["already_isolated"], True, "retry is idempotent marker")
+        for key in ("withdrawn_requests", "withdrawn_errors_5xx", "isolated_at_minute",
+                    "window", "affected_routes"):
+            assert_eq(ib2[key], ib[key], f"idempotent field {key}")
+        s_after = stats("order-api")
+        assert_reconciled(s_after, "order-api after isolation")
+        assert_eq(s_after["totals"], {"requests": 48, "errors_5xx": 10}, "back to baseline")
+        assert_eq(s_after["other"]["requests"], 10, "other recomputed without dup source")
+        assert_eq(s_after["excluded_collectors"], [dup])
+        pay_after = stats("pay-api")
+        # Baseline pay-api: 7+3+9+4+6 = 29 requests, 1+4 = 5 5xx; dup added 4/2.
+        assert_eq(pay_after["totals"], {"requests": 29, "errors_5xx": 5}, "pay-api baseline restored")
+        # New reports from the isolated id are refused; other sources still land.
+        rej = client.post("/v1/records", json={"route": "order-api", "customer": "regular-alpha",
+                                               "status_code": 200, "minute": CUR, "collector_id": dup})
+        assert_eq(rej.status_code, 422)
+        assert_eq(rej.json()["detail"]["code"], "COLLECTOR_ISOLATED")
+        # The shared fake clock has advanced since CUR; use the seed's minute.
+        now_minute = body["now_minute"]
+        ok_post = client.post("/v1/records", json={"route": "order-api", "customer": "regular-alpha",
+                                                   "status_code": 200, "minute": now_minute,
+                                                   "collector_id": "gw-other-9"})
+        assert_eq(ok_post.status_code, 202)
+        s_more = stats("order-api", as_of=now_minute)
+        assert_eq(s_more["totals"]["requests"], 49, "other collectors keep reporting")
+        assert_eq(s_more["excluded_collectors"], [dup])
         rr = client.post("/v1/admin/reset")
         assert_eq(rr.status_code, 200)
         assert_eq(client.get("/v1/routes").json()["count"], 0)
+        assert_eq(client.get("/v1/collectors").json()["count"], 0, "reset clears isolations")
 
-    check("demo seed produces a reconciled scenario; reset clears", t_demo)
+    check("demo seed mixed sources; isolate duplicate collector and recompute", t_demo)
+
+    print("== 9. collector isolation: mixed sources, withdrawal, recompute ==")
+    ISO_CUR = 20_000_000
+    iclock = FakeClock(ISO_CUR)
+    iapp = create_app(clock_minute=iclock, default_k=5)
+    ic = TestClient(iapp)
+    IROUTE = "iso-demo"
+
+    def ipost(customer, code, minute, cid=None, expected=202):
+        body = {"route": IROUTE, "customer": customer, "status_code": code, "minute": minute}
+        if cid is not None:
+            body["collector_id"] = cid
+        resp = ic.post("/v1/records", json=body)
+        assert_eq(resp.status_code, expected, f"iso post {customer}/{cid} m={minute} -> {resp.text}")
+        return resp.json() if resp.content else {}
+
+    def istats(as_of=None):
+        url = f"/v1/routes/{IROUTE}/stats"
+        if as_of is not None:
+            url += f"?at_minute={as_of}"
+        resp = ic.get(url)
+        assert_eq(resp.status_code, 200)
+        return resp.json()
+
+    def t_mixed_sources_and_legacy():
+        # Three sources merge into the same customer/minute cells:
+        # gw-a (healthy), gw-b (the duplicator to be isolated), legacy None.
+        for cid in ("gw-a", "gw-b", None):
+            ipost("cust-x", 200, ISO_CUR, cid)          # 1 req each at current
+        ipost("cust-x", 503, ISO_CUR - 1, "gw-b")       # gw-b only 5xx
+        ipost("cust-x", 200, ISO_CUR - 1, "gw-a")
+        ipost("cust-y", 200, ISO_CUR, "gw-b")           # gw-b only customer
+        ipost("cust-y", 500, ISO_CUR, "gw-a")
+        # ack echoes the normalized collector id; legacy stays null
+        ack = ipost("cust-z", 200, ISO_CUR, "  gw-a  ")
+        assert_eq(ack["collector_id"], "gw-a", "collector id stripped")
+        ack_legacy = ipost("cust-z", 200, ISO_CUR)
+        assert_eq(ack_legacy["collector_id"], None, "legacy ack null")
+        s = istats()
+        # requests: x: 3@cur + 2@cur-1 ; y: 2@cur ; z: 2@cur = 9 ; 5xx: 2
+        assert_eq(s["totals"], {"requests": 9, "errors_5xx": 2}, "mixed-source totals")
+        assert_eq(s["excluded_collectors"], [])
+        assert_reconciled(s, "mixed-source pre-isolation")
+
+    def t_isolation_snapshot_and_recompute():
+        # gw-b in-window cells: x 200@cur, x 503@cur-1, y 200@cur => 3 req, 1 5xx
+        r = ic.post("/v1/collectors/gw-b/isolation")
+        assert_eq(r.status_code, 200, r.text)
+        view = r.json()
+        assert_eq(view["already_isolated"], False)
+        assert_eq((view["withdrawn_requests"], view["withdrawn_errors_5xx"]), (3, 1),
+                  "withdrawal snapshot is the in-window gw-b cells")
+        assert_eq(view["window"], {"from_minute": ISO_CUR - 4, "to_minute": ISO_CUR,
+                                   "bucket_count": 5})
+        assert_eq(view["affected_routes"], [IROUTE])
+        assert_eq(view["isolated_at_minute"], ISO_CUR)
+        # Retry: same snapshot, now marked already_isolated.
+        view2 = ic.post("/v1/collectors/gw-b/isolation").json()
+        assert_eq(view2["already_isolated"], True)
+        assert_eq((view2["withdrawn_requests"], view2["withdrawn_errors_5xx"]), (3, 1))
+        # GET status and listing agree with the frozen record.
+        got = ic.get("/v1/collectors/gw-b/isolation")
+        assert_eq(got.status_code, 200)
+        assert_eq(got.json()["withdrawn_requests"], 3)
+        assert_eq(ic.get("/v1/collectors/gw-unknown/isolation").status_code, 404)
+        listed = ic.get("/v1/collectors").json()
+        assert_eq([x["collector_id"] for x in listed["isolated"]], ["gw-b"])
+        # Recomputed view: 9 - 3 = 6 requests, 2 - 1 = 1 5xx.
+        s = istats()
+        assert_eq(s["totals"], {"requests": 6, "errors_5xx": 1}, "totals after withdrawal")
+        assert_eq(s["excluded_collectors"], ["gw-b"])
+        assert_reconciled(s, "post-isolation")
+        # cust-y was reported by both gw-a (500) and gw-b (200): it survives
+        # with only gw-a's cell -> 1 request / 1 5xx.
+        y = next(c for c in s["customers"] if c["customer"] == "cust-y")
+        assert_eq((y["requests"], y["errors_5xx"]), (1, 1), "shared customer keeps other source")
+        # Minute series no longer contains gw-b's cur-1 503: at cur-1 only
+        # gw-a's 200 remains (1/0); cur holds x(gw-a+legacy)=2, y(gw-a)=1, z=2 -> 5.
+        series = {p["minute"]: (p["requests"], p["errors_5xx"]) for p in s["minute_series"]}
+        assert_eq(series[ISO_CUR], (5, 1), "current minute recomputed")
+        assert_eq(series[ISO_CUR - 1], (1, 0), "gw-b 5xx withdrawn from cur-1")
+
+    def t_post_isolation_admission():
+        # Isolated collector refused even with a fresh in-window minute.
+        rej = ic.post("/v1/records", json={"route": IROUTE, "customer": "cust-x",
+                                           "status_code": 200, "minute": ISO_CUR,
+                                           "collector_id": "gw-b"})
+        assert_eq(rej.status_code, 422)
+        assert_eq(rej.json()["detail"]["code"], "COLLECTOR_ISOLATED")
+        # A window error from an isolated collector still reports isolation.
+        rej2 = ic.post("/v1/records", json={"route": IROUTE, "customer": "cust-x",
+                                            "status_code": 200, "minute": ISO_CUR + 1,
+                                            "collector_id": "gw-b"})
+        assert_eq(rej2.json()["detail"]["code"], "COLLECTOR_ISOLATED")
+        # Other collectors and legacy payloads keep flowing during withdrawal.
+        assert_eq(ipost("cust-x", 200, ISO_CUR, "gw-a")["accepted"], 1)
+        assert_eq(ipost("cust-x", 502, ISO_CUR, None)["accepted"], 1)
+        s = istats()
+        assert_eq(s["totals"], {"requests": 8, "errors_5xx": 2}, "interleaved ingest after isolation")
+        assert_reconciled(s, "interleaved")
+
+    def t_ranking_and_other_recomputed():
+        # New route where a dedicated duplicator alone made a customer the top
+        # regular; after isolating it that customer must drop into other.
+        rank_id = "gw-rank"
+        r2 = "iso-rank"
+        for _ in range(6):
+            ic.post("/v1/records", json={"route": r2, "customer": "dup-only",
+                                         "status_code": 200, "minute": ISO_CUR,
+                                         "collector_id": rank_id})
+        for _ in range(3):
+            ic.post("/v1/records", json={"route": r2, "customer": "clean-1",
+                                         "status_code": 200, "minute": ISO_CUR,
+                                         "collector_id": "gw-a"})
+        ic.post("/v1/records", json={"route": r2, "customer": "clean-2",
+                                     "status_code": 200, "minute": ISO_CUR,
+                                     "collector_id": "gw-a"})
+        ic.put(f"/v1/routes/{r2}/config", json={"k": 1, "priority_customers": []})
+        before = ic.get(f"/v1/routes/{r2}/stats").json()
+        assert_eq([c["customer"] for c in before["customers"]], ["dup-only"], "duplicator tops ranking")
+        ic.post("/v1/collectors/isolation", json={"collector_id": rank_id})
+        after = ic.get(f"/v1/routes/{r2}/stats").json()
+        assert_eq([c["customer"] for c in after["customers"]], ["clean-1"],
+                  "ranking recomputed from remaining sources")
+        # Isolation physically removed dup-only's cells, so the customer has no
+        # row at all; only clean-2 (1 req, squeezed out by K=1) remains in other.
+        assert_eq((after["other"]["requests"], after["other"]["errors_5xx"]), (1, 0),
+                  "withdrawn-only source disappears; unlisted survivor stays in other")
+        assert_eq(after["totals"], {"requests": 4, "errors_5xx": 0})
+        assert_reconciled(after, "ranking recompute")
+        # Overview carries the same excluded list and reconciled totals.
+        overview = ic.get("/v1/routes").json()["routes"]
+        entry = next(e for e in overview if e["route"] == r2)
+        assert_eq(entry["excluded_collectors"], ["gw-b", rank_id])
+        assert_eq(entry["totals"], {"requests": 4, "errors_5xx": 0})
+
+    def t_as_of_uses_one_isolation_state():
+        # Replay at earlier reference minutes: the isolation snapshot taken for
+        # each query still excludes every isolated id uniformly across all
+        # five buckets (gw-b plus the ranking-test id isolated earlier).
+        expected_excluded = ["gw-b", "gw-rank"]
+        for delta in range(0, 5):
+            s = istats(as_of=ISO_CUR - delta)
+            assert_eq(s["excluded_collectors"], expected_excluded, f"as_of -{delta} exclusion")
+            assert_reconciled(s, f"as_of -{delta}")
+            for p in s["minute_series"]:
+                listed = sum(
+                    next(q["requests"] for q in c["minute_series"] if q["minute"] == p["minute"])
+                    for c in s["customers"]
+                )
+                other = next(q["requests"] for q in s["other"]["minute_series"]
+                             if q["minute"] == p["minute"])
+                assert_eq(listed + other, p["requests"], f"as_of -{delta} minute partition")
+
+    def t_out_of_window_cells_swept_not_counted():
+        # A fresh route: gw-b reports one in-window and one already-expired cell.
+        r3 = "iso-expiry"
+        ip = ic.post("/v1/records", json={"route": r3, "customer": "c", "status_code": 200,
+                                          "minute": ISO_CUR, "collector_id": "gw-c"})
+        assert_eq(ip.status_code, 202)
+        # Direct store write of an out-of-window cell (ingest itself rejects it).
+        store = iapp.state.store
+        store._routes.setdefault(r3, {}).setdefault("c", {}).setdefault(
+            "gw-c", {})[ISO_CUR - 9] = [4, 2]
+        view = ic.post("/v1/collectors/gw-c/isolation").json()
+        # Only the in-window single request counts as withdrawn; the stale cell
+        # is deleted but invisible, so it must not inflate the counters.
+        assert_eq((view["withdrawn_requests"], view["withdrawn_errors_5xx"]), (1, 0),
+                  "withdrawal counts window cells only")
+        assert_eq(view["affected_routes"], [r3])
+        s = ic.get(f"/v1/routes/{r3}/stats").json()
+        assert_eq(s["totals"], {"requests": 0, "errors_5xx": 0})
+        # The swept route (no other source, no config) disappears from the list.
+        routes = [e["route"] for e in ic.get("/v1/routes").json()["routes"]]
+        assert_true(r3 not in routes, "data-only route removed once its source is withdrawn")
+
+    def t_body_endpoint_and_validation():
+        # Body form supports ids containing "/".
+        r = ic.post("/v1/collectors/isolation", json={"collector_id": "dc/rack-3/9"})
+        assert_eq(r.status_code, 200)
+        assert_eq(r.json()["collector_id"], "dc/rack-3/9")
+        assert_eq(ic.post("/v1/collectors/isolation", json={"collector_id": "   "}).status_code, 422)
+        assert_eq(ic.post("/v1/collectors/isolation", json={}).status_code, 422)
+        # Whitespace-only collector id on ingest is a standard 422.
+        r = ic.post("/v1/records", json={"route": IROUTE, "customer": "c", "status_code": 200,
+                                         "minute": ISO_CUR, "collector_id": " "})
+        assert_eq(r.status_code, 422)
+
+    check("mixed collectors + legacy null merge per customer/minute", t_mixed_sources_and_legacy)
+    check("isolation snapshot withdraws; totals/ranking/minutes recompute; retry idempotent",
+          t_isolation_snapshot_and_recompute)
+    check("post-isolation: isolated rejected, others interleave successfully",
+          t_post_isolation_admission)
+    check("customer ranking and other bucket recomputed after withdrawal",
+          t_ranking_and_other_recomputed)
+    check("at_minute replays use one consistent isolation state", t_as_of_uses_one_isolation_state)
+    check("out-of-window cells swept but excluded from withdrawn counters",
+          t_out_of_window_cells_swept_not_counted)
+    check("body-form isolation endpoint and input validation", t_body_endpoint_and_validation)
+
+    print("== 10. isolation concurrency: interleaved ingest/withdraw/query ==")
+
+    def t_isolation_concurrency():
+        cclock = FakeClock(30_000_000)
+        capp = create_app(clock_minute=cclock, default_k=4)
+        cc = TestClient(capp)
+        route = "iso-concurrency"
+        errors: list[str] = []
+        stop = threading.Event()
+        mismatches: list[dict] = []
+        # Writer ids are gw-0..gw-4 (wid % 5); isolate two of them mid-flight.
+        bad_ids = {"gw-1", "gw-2"}
+
+        def writer(wid):
+            try:
+                for i in range(150):
+                    cid = f"gw-{wid % 5}"  # ids gw-0..gw-4; two get isolated later
+                    body = {"route": route, "customer": f"cust-{i % 9}",
+                            "status_code": 503 if i % 6 == 0 else 200,
+                            "minute": cclock.t - (i % 5), "collector_id": cid}
+                    r = cc.post("/v1/records", json=body)
+                    if r.status_code == 202:
+                        continue
+                    if r.status_code == 422 and r.json()["detail"]["code"] == "COLLECTOR_ISOLATED":
+                        if cid not in bad_ids:
+                            errors.append(f"unexpected isolation of {cid}")
+                        continue
+                    errors.append(f"writer {r.status_code}: {r.text[:160]}")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        def reader():
+            try:
+                while not stop.is_set():
+                    r = cc.get(f"/v1/routes/{route}/stats")
+                    if r.status_code != 200:
+                        errors.append(f"reader {r.status_code}")
+                        continue
+                    body = r.json()
+                    if not body["reconciliation"]["match"]:
+                        mismatches.append(body["reconciliation"])
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        readers = [threading.Thread(target=reader) for _ in range(3)]
+        for t in readers:
+            t.start()
+        threads = [threading.Thread(target=writer, args=(w,)) for w in range(6)]
+        for t in threads:
+            t.start()
+        # Isolate two ids while writers are still running.
+        for cid in sorted(bad_ids):
+            r = cc.post(f"/v1/collectors/{cid}/isolation")
+            if r.status_code != 200:
+                errors.append(f"isolate {cid}: {r.status_code} {r.text[:160]}")
+            # Immediate retry must return the identical snapshot.
+            r2 = cc.post(f"/v1/collectors/{cid}/isolation").json()
+            if not r2["already_isolated"]:
+                errors.append(f"retry of {cid} not idempotent")
+        for t in threads:
+            t.join(timeout=30)
+            assert_true(not t.is_alive(), "writer hung")
+        stop.set()
+        for t in readers:
+            t.join(timeout=10)
+        assert_eq(errors, [], f"concurrency errors: {errors[:3]}")
+        assert_eq(mismatches, [], f"reconciliation mismatches: {mismatches[:2]}")
+        final = cc.get(f"/v1/routes/{route}/stats").json()
+        assert_reconciled(final, "final concurrent isolation")
+        assert_eq(final["excluded_collectors"], ["gw-1", "gw-2"])
+        # Nothing attributed to the isolated ids can be re-admitted.
+        for cid in sorted(bad_ids):
+            r = cc.post("/v1/records", json={"route": route, "customer": "probe",
+                                             "status_code": 200, "minute": cclock.t,
+                                             "collector_id": cid})
+            assert_eq(r.status_code, 422)
+            assert_eq(r.json()["detail"]["code"], "COLLECTOR_ISOLATED")
+        # A brand new collector still writes fine.
+        r = cc.post("/v1/records", json={"route": route, "customer": "probe",
+                                         "status_code": 200, "minute": cclock.t,
+                                         "collector_id": "gw-fresh"})
+        assert_eq(r.status_code, 202)
+
+    check("concurrent writers/readers with mid-flight isolation stay consistent",
+          t_isolation_concurrency)
 
     print(f"\nSELFCHECK RESULT: {PASS} passed, {FAIL} failed")
     if FAIL:

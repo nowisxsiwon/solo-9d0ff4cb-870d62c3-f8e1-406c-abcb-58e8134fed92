@@ -40,9 +40,9 @@ assert sum(c["errors_5xx"] for c in s["customers"]) + s["other"]["errors_5xx"] =
 print("DEMO_RECONCILIATION_OK")
 '
 
-say "5. 上报一笔新请求（当前分钟），随后查询"
+say "5. 上报一笔新请求（当前分钟，带采集器编号），随后查询"
 curl -fsS -X POST "$BASE_URL/v1/records" -H 'Content-Type: application/json' \
-  -d "{\"route\":\"$ROUTE\",\"customer\":\"vip-troubleshoot\",\"status_code\":503,\"minute\":$NOW_MIN}" | pp
+  -d "{\"route\":\"$ROUTE\",\"customer\":\"vip-troubleshoot\",\"status_code\":503,\"minute\":$NOW_MIN,\"collector_id\":\"gw-main-1\"}" | pp
 curl -fsS "$BASE_URL/v1/routes/$ROUTE/stats" | python3 -c '
 import sys, json
 s = json.load(sys.stdin)
@@ -51,4 +51,38 @@ print("vip-troubleshoot now:", vip["requests"], "requests /", vip["errors_5xx"],
 print("reconciliation match:", s["reconciliation"]["match"])
 '
 
-say "完成。浏览器打开 $BASE_URL/docs 可交互重试。"
+say "6. 隔离重复上报的采集器 gw-dup-7：撤回已入账计数，返回窗口内撤回量"
+curl -fsS -X POST "$BASE_URL/v1/collectors/gw-dup-7/isolation" | pp
+
+say "7. 再调一次隔离接口（重试）：返回首次结果，already_isolated=true"
+curl -fsS -X POST "$BASE_URL/v1/collectors/gw-dup-7/isolation" | python3 -c '
+import sys, json
+s = json.load(sys.stdin)
+print("already_isolated:", s["already_isolated"],
+      "withdrawn:", s["withdrawn_requests"], "requests /", s["withdrawn_errors_5xx"], "5xx")
+assert s["already_isolated"] is True
+'
+
+say "8. 隔离后该编号上报被拒收；其他采集器与旧格式照常上报"
+curl -sS -o /tmp/iso-reject.json -w "isolated post HTTP %{http_code}\n" -X POST \
+  "$BASE_URL/v1/records" -H 'Content-Type: application/json' \
+  -d "{\"route\":\"$ROUTE\",\"customer\":\"regular-alpha\",\"status_code\":200,\"minute\":$NOW_MIN,\"collector_id\":\"gw-dup-7\"}"
+python3 -c 'import json;print("detail:", json.load(open("/tmp/iso-reject.json"))["detail"])'
+curl -fsS -X POST "$BASE_URL/v1/records" -H 'Content-Type: application/json' \
+  -d "{\"route\":\"$ROUTE\",\"customer\":\"regular-alpha\",\"status_code\":200,\"minute\":$NOW_MIN,\"collector_id\":\"gw-main-1\"}" | pp
+curl -fsS -X POST "$BASE_URL/v1/records" -H 'Content-Type: application/json' \
+  -d "{\"route\":\"$ROUTE\",\"customer\":\"legacy-cust\",\"status_code\":200,\"minute\":$NOW_MIN}" | pp
+
+say "9. 统计已排除该采集器并重算；查询隔离状态与清单"
+curl -fsS "$BASE_URL/v1/routes/$ROUTE/stats" | python3 -c '
+import sys, json
+s = json.load(sys.stdin)
+print("totals:", s["totals"], "excluded_collectors:", s["excluded_collectors"])
+print("reconciliation match:", s["reconciliation"]["match"])
+assert s["reconciliation"]["match"]
+assert s["excluded_collectors"] == ["gw-dup-7"]
+'
+curl -fsS "$BASE_URL/v1/collectors/gw-dup-7/isolation" | pp
+curl -fsS "$BASE_URL/v1/collectors" | pp
+
+say "完成。浏览器打开 $BASE_URL/docs 可交互重试（见 isolation 分组）。"
