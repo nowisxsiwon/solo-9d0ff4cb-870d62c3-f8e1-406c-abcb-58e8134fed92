@@ -1,0 +1,25 @@
+services:
+  gateway-customer-metrics:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gateway-customer-metrics:latest
+    container_name: gateway-customer-metrics
+    ports:
+      - "8000:8000"
+    environment:
+      # Default per-route K before the on-call sets an explicit policy.
+      DEFAULT_K: "5"
+      # Set to "info" / "debug" if needed.
+      UVICORN_LOG_LEVEL: "info"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2); sys.exit(0 if r.status == 200 else 1)"
+      interval: 10s
+      timeout: 3s
+      start_period: 5s
+      retries: 5
